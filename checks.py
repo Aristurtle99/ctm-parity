@@ -1,0 +1,258 @@
+import math
+import traceback
+import torch
+from data import make_bits
+from model import BitEmbedding, Attention, Synapse, NeuronModels, update_history
+
+# full sizes, used for every shape check
+STRINGS = 5
+WIDTH = 64
+HEADS = 4
+NEURONS = 128
+MEMORY = 8          # remembered inputs per neuron
+HIDDEN = 16         # hidden numbers per neuron, different from MEMORY so a mix-up can't hide
+STATE = 136         # size of the state that makes the query
+LENGTHS = [4, 8, 16]
+
+failed = []         # labels of the failed checks for the piece being checked
+
+
+def report(label, ok, expected, got):
+    print("  ok  " if ok else "  BAD ", label)
+    if not ok:
+        print("        expected:", expected)
+        print("        got:     ", got)
+        failed.append(label)
+
+
+def check_shape(label, got, expected):
+    report(f"{label} {expected}", tuple(got.shape) == expected, expected, tuple(got.shape))
+
+
+def check_close(label, got, expected):
+    ok = got.shape == expected.shape and torch.allclose(got, expected, atol=1e-3)
+    report(label, ok, expected.tolist(), got.tolist())
+
+
+def check_true(label, ok, expected):
+    report(label, bool(ok), expected, "that was not the case")
+
+
+def seeded_bits(length):
+    g = torch.Generator()
+    g.manual_seed(0)
+    return make_bits(STRINGS, length, g)
+
+
+def check_bit_embedding():
+    embedder = BitEmbedding(WIDTH)
+    for length in LENGTHS:
+        bits = seeded_bits(length)
+        before = embedder(bits)
+        check_shape(f"shape with {length} bits", before, (STRINGS, length, WIDTH))
+
+        # flip one bit: only the vector at that spot may change
+        flipped = bits.clone()
+        flipped[2, 1] = -flipped[2, 1]
+        changed = (embedder(flipped) - before).abs().amax(dim=2) > 1e-4   # (strings, length), True where a vector moved
+        only_spot = torch.zeros(STRINGS, length, dtype=torch.bool)
+        only_spot[2, 1] = True
+        check_true(f"flipping one of {length} bits changes only its own vector", torch.equal(changed, only_spot),
+                   "a change at string 2, position 1 and nowhere else")
+
+        # all bits equal: any difference between vectors must come from the position
+        same = embedder(torch.ones(STRINGS, length))[0]                  # (length, width)
+        gaps = torch.cdist(same, same) + 100 * torch.eye(length)         # ignore each vector's distance to itself
+        check_true(f"all {length} positions get different vectors", gaps.min() > 1e-3,
+                   "no two positions with the same vector")
+
+    # by hand, width 4. Angles 0, 90, 180 give the points (0, 1), (-1, 0), (0, -1).
+    # The position goes in slots 0 and 1, the bit (-1 or 1) in slot 2, and mix does nothing.
+    # Sums: (0, 1, -1, 0), (-1, 0, 1, 0), (0, -1, 1, 0). Each has mean 0 and variance 2/4,
+    # so LayerNorm divides by sqrt(0.5), which turns every 1 into 1.4142.
+    tiny = BitEmbedding(4)
+    with torch.no_grad():
+        tiny.bit_embed.weight.copy_(torch.tensor([[0., 0., -1., 0.], [0., 0., 1., 0.]]))
+        tiny.pos_embed.weight.copy_(torch.tensor([[1., 0.], [0., 1.], [0., 0.], [0., 0.]]))
+        tiny.pos_embed.bias.zero_()
+        tiny.mix.weight.copy_(torch.eye(4))
+        tiny.mix.bias.zero_()
+    r = 1.4142
+    expected = torch.tensor([[[0., r, -r, 0.], [-r, 0., r, 0.], [0., -r, r, 0.]]])
+    check_close("known numbers for bits -1, 1, 1", tiny(torch.tensor([[-1., 1., 1.]])), expected)
+
+
+def check_attention():
+    embedder = BitEmbedding(WIDTH)
+    attention = Attention(query_size=STATE, width=WIDTH, heads=HEADS)
+    state = torch.randn(STRINGS, STATE)
+    for length in LENGTHS:
+        bit_vectors = embedder(seeded_bits(length))
+        output, weights = attention(state, bit_vectors)
+        check_shape(f"output shape with {length} bits", output, (STRINGS, WIDTH))
+        check_shape(f"weights shape with {length} bits", weights, (STRINGS, HEADS, length))
+        check_close(f"weights add up to 1 for every head, {length} bits", weights.sum(dim=2), torch.ones(STRINGS, HEADS))
+        check_true(f"no negative weights, {length} bits", (weights >= 0).all(), "every weight 0 or more")
+
+        # attention has no sense of order: weights follow the bits, the output stays the same
+        order = torch.randperm(length)
+        new_output, new_weights = attention(state, bit_vectors[:, order])
+        check_true(f"shuffling {length} bits shuffles the weights", torch.allclose(weights[:, :, order], new_weights, atol=1e-6),
+                   "the same weights in the shuffled order")
+        check_true(f"shuffling {length} bits keeps the output", torch.allclose(output, new_output, atol=1e-5),
+                   "the same output")
+
+        # a new state for string 2 must change what string 2 looks at, and no other string
+        new_state = state.clone()
+        new_state[2] = torch.randn(STATE)
+        _, new_weights = attention(new_state, bit_vectors)
+        changed = (new_weights - weights).abs().amax(dim=(1, 2)) > 1e-4  # (strings,)
+        check_true(f"changing one state changes only that string's weights, {length} bits",
+                   changed.tolist() == [False, False, True, False, False], "a change in string 2 only")
+
+    # by hand, width 4, 2 heads, 2 positions, every layer set to "do nothing".
+    # Head 0 of string 0: scores log(3) and 0, so the weights are 3/4 and 1/4.
+    # All other queries are 0, so the scores tie and the weights are 1/2 and 1/2.
+    # Position 0 holds (1, 0 | 0, 4) and position 1 holds (0, 8 | 8, 0), with | between the heads.
+    tiny = Attention(query_size=4, width=4, heads=2)
+    with torch.no_grad():
+        for layer in [tiny.query, tiny.key, tiny.value, tiny.out]:
+            layer.weight.copy_(torch.eye(4))
+            layer.bias.zero_()
+    q = math.log(3) * 2 ** 0.5                                           # times sqrt(2), because the code divides by sqrt(head_size)
+    tiny_state = torch.tensor([[q, 0., 0., 0.], [0., 0., 0., 0.]])
+    tiny_bits = torch.tensor([[1., 0., 0., 4.], [0., 8., 8., 0.]]).expand(2, 2, 4)
+    output, weights = tiny(tiny_state, tiny_bits)
+    check_close("known weights", weights, torch.tensor([[[0.75, 0.25], [0.5, 0.5]], [[0.5, 0.5], [0.5, 0.5]]]))
+    check_close("known output", output, torch.tensor([[0.75, 2., 4., 2.], [0.5, 4., 4., 2.]]))
+
+
+def check_synapse():
+    synapse = Synapse(width=WIDTH, neurons=NEURONS)
+    seen = torch.randn(STRINGS, WIDTH)
+    neurons = torch.randn(STRINGS, NEURONS)
+    out = synapse(seen, neurons)
+    check_shape("output shape", out, (STRINGS, NEURONS))
+    check_close("mean is 0 for every string", out.mean(dim=1), torch.zeros(STRINGS))
+    check_close("spread is 1 for every string", out.std(dim=1, unbiased=False), torch.ones(STRINGS))
+
+    # both inputs must matter, and strings must not leak into each other
+    only_two = [False, False, True, False, False]
+    new_seen = seen.clone()
+    new_seen[2] = torch.randn(WIDTH)
+    changed = (synapse(new_seen, neurons) - out).abs().amax(dim=1) > 1e-4
+    check_true("changing what one string saw changes only that string", changed.tolist() == only_two, "a change in string 2 only")
+    new_neurons = neurons.clone()
+    new_neurons[2] = torch.randn(NEURONS)
+    changed = (synapse(seen, new_neurons) - out).abs().amax(dim=1) > 1e-4
+    check_true("changing one string's neurons changes only that string", changed.tolist() == only_two, "a change in string 2 only")
+
+    # by hand, width 2, 4 neurons. Signal = neuron value, plus seen[0] for neuron 0.
+    # Gates: 0 for neurons 0 to 2 (lets half through), -100 for neuron 3 (lets nothing through).
+    # String 0: signals (2, -2, 0, 8) -> (1, -1, 0, 0). String 1: signals (-2, 0, 2, 5) -> (-1, 0, 1, 0).
+    # Both have mean 0 and variance 2/4, so LayerNorm turns every 1 into 1.4142.
+    tiny = Synapse(width=2, neurons=4)
+    with torch.no_grad():
+        tiny.layer1.weight.zero_()
+        tiny.layer1.weight[0, 0] = 1.                                    # column 0 is seen[0]
+        tiny.layer1.weight[:4, 2:] = torch.eye(4)                        # columns 2 to 5 are the neurons
+        tiny.layer1.bias.zero_()
+        tiny.layer1.bias[7] = -100.                                      # rows 4 to 7 are the gates
+    tiny_out = tiny(torch.tensor([[1., 9.], [-2., 9.]]), torch.tensor([[1., -2., 0., 8.], [0., 0., 2., 5.]]))
+    r = 1.4142
+    check_close("known numbers", tiny_out, torch.tensor([[r, -r, 0., 0.], [-r, 0., r, 0.]]))
+
+
+def check_neuron_models_shape():
+    models = NeuronModels(neurons=NEURONS, memory=MEMORY, hidden=HIDDEN)
+    out = models(torch.randn(STRINGS, NEURONS, MEMORY))
+    check_shape("output shape", out, (STRINGS, NEURONS))
+
+
+def check_neuron_models_behaviour():
+    models = NeuronModels(neurons=NEURONS, memory=MEMORY, hidden=HIDDEN)
+    history = torch.randn(STRINGS, NEURONS, MEMORY)
+    out = models(history).reshape(STRINGS, NEURONS)
+
+    # change one neuron's history: only that neuron's output may change
+    new_history = history.clone()
+    new_history[2, 10] += 1.
+    changed = models(new_history).reshape(STRINGS, NEURONS) != out       # (strings, neurons)
+    only_spot = torch.zeros(STRINGS, NEURONS, dtype=torch.bool)
+    only_spot[2, 10] = True
+    check_true("changing one neuron's history changes only that neuron", torch.equal(changed, only_spot),
+               "a change at string 2, neuron 10 and nowhere else")
+
+    # same history for every neuron: outputs still differ, because each neuron has its own weights
+    same = models(torch.ones(STRINGS, NEURONS, MEMORY)).reshape(STRINGS, NEURONS)
+    check_true("neurons with the same history give different outputs", same[0].unique().numel() > NEURONS // 2,
+               "mostly different numbers across the neurons")
+
+
+def check_neuron_models_known_numbers():
+    # by hand, 2 neurons, 3 remembered inputs, 2 hidden numbers.
+    # Layer 1: signal 0 = oldest input, signal 1 = newest input. Gates of 0 let half through.
+    # Neuron 0 adds a bias of 1 to signal 0. Neuron 1 has a gate bias of -100, which blocks signal 1.
+    # Layer 2: add the two hidden numbers, neuron 0 adds a bias of 1, and a gate of 0 lets half through.
+    # String 0, neuron 0: (3+1)/2 + 4/2 = 4, then (4+1)/2 = 2.5.    Neuron 1: 6/2 + 0 = 3, then 3/2 = 1.5.
+    # String 1, neuron 0: (1+1)/2 + 1/2 = 1.5, then (1.5+1)/2 = 1.25. Neuron 1: 2/2 + 0 = 1, then 1/2 = 0.5.
+    tiny = NeuronModels(neurons=2, memory=3, hidden=2)
+    check_shape("layer 2 weights shape (neurons, hidden, 2)", tiny.wei2, (2, 2, 2))
+    with torch.no_grad():
+        tiny.wei1.zero_()
+        tiny.wei1[:, 0, 0] = 1.
+        tiny.wei1[:, 2, 1] = 1.
+        tiny.bias1.copy_(torch.tensor([[1., 0., 0., 0.], [0., 0., 0., -100.]]))
+        tiny.wei2.copy_(torch.tensor([[1., 0.], [1., 0.]]).expand(2, 2, 2))
+        tiny.bias2.copy_(torch.tensor([[1., 0.], [0., 0.]]))
+    out = tiny(torch.tensor([[[3., 1., 4.], [6., 2., 8.]], [[1., 0., 1.], [2., 5., 5.]]]))
+    check_close("known numbers", out.reshape(2, 2), torch.tensor([[2.5, 1.5], [1.25, 0.5]]))
+
+
+def check_update_history():
+    history = torch.randn(STRINGS, NEURONS, MEMORY)
+    new_inputs = torch.randn(STRINGS, NEURONS)
+    history[3, 50] = torch.tensor([3., 1., 4., 1., 5., 9., 2., 6.])      # the known list, hidden among random numbers
+    new_inputs[3, 50] = 7.
+    original = history.clone()
+    out = update_history(history, new_inputs)
+    check_shape("output shape", out, (STRINGS, NEURONS, MEMORY))
+    check_close("3 1 4 1 5 9 2 6 with new input 7", out[3, 50], torch.tensor([1., 4., 1., 5., 9., 2., 6., 7.]))
+    check_true("every neuron's newest slot is its new input", torch.equal(out[:, :, -1], new_inputs), "last slot = new input")
+    check_true("every neuron's other slots move one step older", torch.equal(out[:, :, :-1], original[:, :, 1:]),
+               "slots 1 to 7 moved to 0 to 6")
+    check_true("the history passed in is left alone", torch.equal(history, original), "the same numbers as before the call")
+
+    # change one neuron's history: only that neuron's output may change
+    new_history = original.clone()
+    new_history[2, 10] += 1.
+    changed = (update_history(new_history, new_inputs) != out).any(dim=2)   # (strings, neurons)
+    only_spot = torch.zeros(STRINGS, NEURONS, dtype=torch.bool)
+    only_spot[2, 10] = True
+    check_true("changing one neuron's history changes only that neuron", torch.equal(changed, only_spot),
+               "a change at string 2, neuron 10 and nowhere else")
+
+
+if __name__ == "__main__":
+    pieces = [
+        ("BitEmbedding", [check_bit_embedding]),
+        ("Attention", [check_attention]),
+        ("Synapse", [check_synapse]),
+        ("NeuronModels", [check_neuron_models_shape, check_neuron_models_behaviour, check_neuron_models_known_numbers]),
+        ("update_history", [check_update_history]),
+    ]
+    summary = []
+    for name, checks in pieces:
+        print(name)
+        failed.clear()
+        for check in checks:
+            torch.manual_seed(0)                                         # every check starts from the same seed
+            try:
+                check()
+            except Exception:                                            # a crash is a FAIL, but the other checks still run
+                print("  BAD ", check.__name__, "crashed")
+                print(traceback.format_exc())
+                failed.append("crashed")
+        summary.append(f"{'FAIL' if failed else 'PASS'}  {name}")
+        print()
+    print("\n".join(summary))
