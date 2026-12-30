@@ -154,3 +154,56 @@ def update_history(history, new_inputs):                                     # h
     # 3. put the newest input at the end
     out = torch.cat((history,new_inputs),dim=2)                              # (strings, neurons, memory)
     return out                                                               # (strings, neurons, memory)
+
+class Synchrony(nn.Module):
+    """Takes in the current neuron values plus the running sums and counts so far, and gives out the synchrony, the new sums and the new counts.
+    Its job is to measure how much each pair of picked neurons is active together, with a learned decay that decides how fast each pair forgets."""
+
+    def __init__(self, neurons, picks):
+        super().__init__()
+        # 1. pick the neurons once, here, so every call compares the same pairs
+        neuron_row = torch.randint(0,neurons,(picks,))                       # (picks,), random neuron numbers for the rows
+        neuron_col = torch.randint(0,neurons,(picks,))                       # (picks,), random neuron numbers for the columns
+
+        # 2. the spots on and above the diagonal of a (picks, picks) table: i = row, j = column
+        i, j = torch.triu_indices(picks, picks)                              # (pairs,) each, pairs = picks * (picks + 1) / 2, e.g. 16 * 17 / 2 = 136
+
+        # 3. one learned decay per pair. 0 means forget nothing, a bigger number means forget faster
+        self.num_pairs = len(i)                                              # a plain int, e.g. 136
+        self.d = nn.Parameter(torch.zeros(1,self.num_pairs))                 # (1, pairs), the 1 lets every string share the same decays
+
+
+        # 4. a buffer is saved with the model but not trained, which fits because these are fixed positions
+        self.register_buffer("rows",neuron_row)                              # (picks,)
+        self.register_buffer("cols",neuron_col)                              # (picks,)
+        self.register_buffer("i",i)                                          # (pairs,)
+        self.register_buffer("j",j)                                          # (pairs,)
+
+    def forward(self,z_neurons,old_sums,old_counts):                         # z_neurons: (strings, neurons), old_sums and old_counts: (strings, pairs)
+        # 1. read the values of the picked neurons
+        z_row = z_neurons[:,self.rows]                                       # (strings, picks)
+        z_col = z_neurons[:,self.cols]                                       # (strings, picks)
+
+        
+        # 2. turn the decay into the share of the past to keep: exp(-0) = 1 keeps all, exp(-15) keeps almost nothing.
+        #    the limits are applied outside the gradient (no_grad), so they can't block d from learning
+        with torch.no_grad():
+            self.d.clamp_(0, 15)                                             # (1, pairs), values 0 to 15, the _ means it changes d itself
+        keep = torch.exp(-self.d)                                            # (1, pairs), values from almost 0 up to 1
+
+        # 3. multiply every row value by every column value: s = string, r = row, c = column. Nothing is summed away
+        multi_tensor = torch.einsum("sr,sc->src",z_row,z_col)                # (strings, picks, picks)
+
+        # 4. keep only the spots on and above the diagonal, laid out in one line
+        products = multi_tensor[:,self.i,self.j]                             # (strings, pairs)
+
+        # 5. shrink the past by keep, then add this step: products go to the sums, and 1 goes to the counts
+        sums_out = keep*old_sums+products                                    # (strings, pairs)
+        counts = keep * old_counts +1                                        # (strings, pairs), how many steps are remembered
+
+        # 6. divide by the square root of the count, so the numbers don't grow just because more steps went by
+        sync = sums_out/torch.sqrt(counts)                                   # (strings, pairs)
+
+        return sync, sums_out, counts                                        # (strings, pairs) for all three
+
+    

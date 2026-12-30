@@ -2,7 +2,7 @@ import math
 import traceback
 import torch
 from data import make_bits
-from model import BitEmbedding, Attention, Synapse, NeuronModels, update_history
+from model import BitEmbedding, Attention, Synapse, NeuronModels, update_history, Synchrony
 
 # full sizes, used for every shape check
 STRINGS = 5
@@ -11,6 +11,7 @@ HEADS = 4
 NEURONS = 128
 MEMORY = 8          # remembered inputs per neuron
 HIDDEN = 16         # hidden numbers per neuron, different from MEMORY so a mix-up can't hide
+PICKS = 16          # picked neurons per side, which gives 16 * 17 / 2 = 136 pairs
 STATE = 136         # size of the state that makes the query
 LENGTHS = [4, 8, 16]
 
@@ -233,6 +234,118 @@ def check_update_history():
                "a change at string 2, neuron 10 and nowhere else")
 
 
+def check_synchrony_full_size():
+    synchrony = Synchrony(neurons=NEURONS, picks=PICKS)
+    z = torch.randn(STRINGS, NEURONS)
+    old_sums = torch.randn(STRINGS, STATE)
+    old_counts = torch.rand(STRINGS, STATE) * 5
+    original = old_sums.clone()
+    original_counts = old_counts.clone()
+    sync, out, counts = synchrony(z, old_sums, old_counts)               # d starts at 0, so nothing is forgotten here
+    check_shape("sync shape", sync, (STRINGS, STATE))
+    check_shape("sums shape", out, (STRINGS, STATE))
+    check_shape("counts shape", counts, (STRINGS, STATE))
+    check_true("the old counts passed in are left alone", torch.equal(old_counts, original_counts), "the same numbers as before the call")
+    check_true("without decay, every count goes up by 1", torch.allclose(counts, original_counts + 1), "old count + 1")
+    check_true("sync is sums / sqrt(counts)", torch.allclose(sync, out / counts ** 0.5, atol=1e-5), "sums divided by the square root of the counts")
+    check_true("the old sums passed in are left alone", torch.equal(old_sums, original), "the same numbers as before the call")
+
+    # rebuild every pair with plain loops: row pick a times column pick b, for b from a upwards
+    pairs = [(a, b) for a in range(PICKS) for b in range(a, PICKS)]
+    products = torch.stack([z[:, synchrony.rows[a]] * z[:, synchrony.cols[b]] for a, b in pairs], dim=1)   # (strings, pairs)
+    check_true("every pair is old sum + row neuron * column neuron", torch.allclose(out, original + products, atol=1e-5),
+               "the same numbers as the plain loops")
+
+    # two steps in a row must add up
+    z2 = torch.randn(STRINGS, NEURONS)
+    zeros = torch.zeros(STRINGS, STATE)
+    _, first, first_counts = synchrony(z, zeros, zeros)
+    _, second, _ = synchrony(z2, zeros, zeros)
+    _, two_steps, _ = synchrony(z2, first, first_counts)
+    check_true("two steps add up", torch.allclose(two_steps, first + second, atol=1e-5),
+               "step 1 products + step 2 products")
+
+    # change one picked neuron in string 2: only the pairs that use it may change, and only in string 2
+    neuron = synchrony.rows[3].item()
+    new_z = z.clone()
+    new_z[2, neuron] += 1.
+    changed = (synchrony(new_z, old_sums, old_counts)[1] - out).abs() > 1e-6            # (strings, pairs)
+    expected = torch.zeros(STRINGS, STATE, dtype=torch.bool)
+    expected[2] = torch.tensor([synchrony.rows[a].item() == neuron or synchrony.cols[b].item() == neuron for a, b in pairs])
+    check_true("changing one neuron changes only the pairs that use it", torch.equal(changed, expected),
+               "changes in string 2, only at pairs with that neuron")
+
+
+def check_synchrony_picks():
+    synchrony = Synchrony(neurons=NEURONS, picks=PICKS)
+    both = torch.cat((synchrony.rows, synchrony.cols))
+    check_true("picks are real neuron numbers", both.min() >= 0 and both.max() < NEURONS, "numbers from 0 to 127")
+
+    # a second copy picks other neurons, until it loads the saved ones
+    other = Synchrony(neurons=NEURONS, picks=PICKS)
+    other.load_state_dict(synchrony.state_dict())
+    z = torch.randn(STRINGS, NEURONS)
+    zeros = torch.zeros(STRINGS, STATE)
+    check_true("the picks are saved with the model", torch.equal(other(z, zeros, zeros)[1], synchrony(z, zeros, zeros)[1]),
+               "the same output after loading the saved model")
+
+
+def check_synchrony_known_numbers():
+    # by hand, 4 neurons, 3 picks: rows read neurons 0, 1, 2 and columns read neurons 3, 1, 0.
+    # String 0: rows (1, 2, 3), columns (4, 2, 1). Pairs in order: 1*4, 1*2, 1*1, 2*2, 2*1, 3*1 = 4, 2, 1, 4, 2, 3.
+    # Added to the old sums 10, 20, 30, 40, 50, 60.
+    # String 1: rows (2, -1, 0), columns (1, -1, 2). Pairs: 2*1, 2*-1, 2*2, -1*-1, -1*2, 0*2 = 2, -2, 4, 1, -2, 0.
+    # Added to old sums of 0.
+    tiny = Synchrony(neurons=4, picks=3)
+    tiny.rows.copy_(torch.tensor([0, 1, 2]))
+    tiny.cols.copy_(torch.tensor([3, 1, 0]))
+    z = torch.tensor([[1., 2., 3., 4.], [2., -1., 0., 1.]])
+    old_sums = torch.tensor([[10., 20., 30., 40., 50., 60.], [0., 0., 0., 0., 0., 0.]])
+    _, sums, _ = tiny(z, old_sums, torch.zeros(2, 6))
+    check_close("known sums without decay", sums, torch.tensor([[14., 22., 31., 44., 52., 63.], [2., -2., 4., 1., -2., 0.]]))
+
+
+def check_synchrony_decay():
+    # by hand, the same tiny example, but now with decay. log(2) keeps half, because exp(-log(2)) = 1/2.
+    # Pair 0 has d = log(2). Pair 1 has d = -5, which must act like 0. The other pairs have d = 0.
+    # String 0, old counts 3: pair 0 has sum 10/2 + 4 = 9 and count 3/2 + 1 = 2.5, so sync = 9 / sqrt(2.5) = 5.6921.
+    # The other pairs have count 4, so sync is half the sum: 22, 31, 44, 52, 63 -> 11, 15.5, 22, 26, 31.5.
+    # String 1, old sums and counts 0: the sums are the products, the counts are 1, so sync = sums.
+    tiny = Synchrony(neurons=4, picks=3)
+    tiny.rows.copy_(torch.tensor([0, 1, 2]))
+    tiny.cols.copy_(torch.tensor([3, 1, 0]))
+    with torch.no_grad():
+        tiny.d.copy_(torch.tensor([[math.log(2), -5., 0., 0., 0., 0.]]))
+    z = torch.tensor([[1., 2., 3., 4.], [2., -1., 0., 1.]])
+    old_sums = torch.tensor([[10., 20., 30., 40., 50., 60.], [0., 0., 0., 0., 0., 0.]])
+    old_counts = torch.tensor([[3., 3., 3., 3., 3., 3.], [0., 0., 0., 0., 0., 0.]])
+    sync, sums, counts = tiny(z, old_sums, old_counts)
+    products = [2., -2., 4., 1., -2., 0.]
+    check_close("known sums with decay", sums, torch.tensor([[9., 22., 31., 44., 52., 63.], products]))
+    check_close("known counts with decay", counts, torch.tensor([[2.5, 4., 4., 4., 4., 4.], [1., 1., 1., 1., 1., 1.]]))
+    check_close("known sync with decay", sync, torch.tensor([[5.6921, 11., 15.5, 22., 26., 31.5], products]))
+
+
+def check_synchrony_learning():
+    synchrony = Synchrony(neurons=NEURONS, picks=PICKS)
+    check_true("only the decay d is trained", [name for name, _ in synchrony.named_parameters()] == ["d"], "d and nothing else")
+    sync, _, _ = synchrony(torch.randn(STRINGS, NEURONS), torch.randn(STRINGS, STATE), torch.ones(STRINGS, STATE))
+    sync.sum().backward()
+    check_true("training can move every decay from its start", (synchrony.d.grad != 0).all(), "a gradient for all 136 decays")
+
+    # several steps in a row, then one backward pass, starting from decays that went below 0
+    with torch.no_grad():
+        synchrony.d.fill_(-0.5)
+    synchrony.zero_grad()
+    sums = torch.zeros(STRINGS, STATE)
+    counts = torch.zeros(STRINGS, STATE)
+    for step in range(5):
+        sync, sums, counts = synchrony(torch.randn(STRINGS, NEURONS), sums, counts)
+    sync.sum().backward()
+    check_true("decays below 0 are put back to 0", (synchrony.d == 0).all(), "every decay at 0")
+    check_true("decays can still learn after 5 steps", (synchrony.d.grad != 0).all(), "a gradient for all 136 decays")
+
+
 if __name__ == "__main__":
     pieces = [
         ("BitEmbedding", [check_bit_embedding]),
@@ -240,6 +353,8 @@ if __name__ == "__main__":
         ("Synapse", [check_synapse]),
         ("NeuronModels", [check_neuron_models_shape, check_neuron_models_behaviour, check_neuron_models_known_numbers]),
         ("update_history", [check_update_history]),
+        ("Synchrony", [check_synchrony_full_size, check_synchrony_picks, check_synchrony_known_numbers,
+                       check_synchrony_decay, check_synchrony_learning]),
     ]
     summary = []
     for name, checks in pieces:
