@@ -14,11 +14,11 @@ for seed in range(10):
     model.load_state_dict(torch.load(f"checkpoints/ctm/ctm_16bits_seed{seed}.pt"))
     with torch.no_grad():
         _, weights = model(bits)                      # (strings, ticks, heads, length)
-    picture = weights.mean(dim=0)                     # average only the strings: (ticks, heads, length)
+    picture = weights[0]                              # one string only: (ticks, heads, length)
     for head in range(4):
         ax = axes[seed, head]
         ax.imshow(picture[:, head].numpy(), aspect="auto", vmin=0, vmax=0.5)
         ax.set_title(f"seed {seed}, head {head}")
 
 plt.tight_layout()
-plt.savefig("heads.png", dpi=100)
+plt.savefig("heads_one_string.png", dpi=100)
