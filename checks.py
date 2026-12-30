@@ -1,8 +1,8 @@
 import math
 import traceback
 import torch
-from data import make_bits
-from model import BitEmbedding, Attention, Synapse, NeuronModels, update_history, Synchrony
+from data import make_bits, running_parity
+from model import BitEmbedding, Attention, Synapse, NeuronModels, update_history, Synchrony, CTM
 
 # full sizes, used for every shape check
 STRINGS = 5
@@ -12,6 +12,7 @@ NEURONS = 128
 MEMORY = 8          # remembered inputs per neuron
 HIDDEN = 16         # hidden numbers per neuron, different from MEMORY so a mix-up can't hide
 PICKS = 16          # picked neurons per side, which gives 16 * 17 / 2 = 136 pairs
+TICKS = 7           # different from every other size, so a mix-up can't hide
 STATE = 136         # size of the state that makes the query
 LENGTHS = [4, 8, 16]
 
@@ -346,6 +347,123 @@ def check_synchrony_learning():
     check_true("decays can still learn after 5 steps", (synchrony.d.grad != 0).all(), "a gradient for all 136 decays")
 
 
+def make_ctm(length, ticks=TICKS):
+    return CTM(length=length, width=WIDTH, neurons=NEURONS, heads=HEADS, memory=MEMORY, hidden=HIDDEN, picks=PICKS, ticks=ticks)
+
+
+def record(piece, calls):
+    # after every call of this piece, store what went in and what came out
+    piece.register_forward_hook(lambda _, inputs, output: calls.append((inputs, output)))
+
+
+def check_ctm_full_size():
+    for length in LENGTHS:
+        model = make_ctm(length)
+        bits = seeded_bits(length)
+        answers, weights = model(bits)
+        check_shape(f"answers shape with {length} bits", answers, (STRINGS, TICKS, length, 2))
+        check_shape(f"weights shape with {length} bits", weights, (STRINGS, TICKS, HEADS, length))
+        check_close(f"weights add up to 1 for every tick and head, {length} bits", weights.sum(dim=3), torch.ones(STRINGS, TICKS, HEADS))
+
+        # nothing may be left over from the last call
+        check_true(f"the same {length} bits give the same answers twice", torch.equal(model(bits)[0], answers), "the same answers")
+
+        flipped = bits.clone()
+        flipped[2, 1] = -flipped[2, 1]
+        changed = (model(flipped)[0] - answers).abs().amax(dim=(1, 2, 3)) > 1e-6   # (strings,)
+        check_true(f"flipping one of {length} bits changes only that string's answers",
+                   changed.tolist() == [False, False, True, False, False], "a change in string 2 only")
+
+        # the same model with 3 ticks must agree with the first 3 of 7 ticks
+        short = make_ctm(length, ticks=3)
+        short.load_state_dict(model.state_dict())
+        check_true(f"extra ticks don't change the earlier answers, {length} bits", torch.allclose(short(bits)[0], answers[:, :3], atol=1e-5),
+                   "the same first 3 ticks")
+
+
+def check_ctm_wiring():
+    # listen in on the pieces and check that each tick hands the right thing to the next piece
+    model = make_ctm(16)
+    looks, mixes, thoughts = [], [], []
+    record(model.attention, looks)
+    record(model.synapse, mixes)
+    record(model.neuron_models, thoughts)
+    model(seeded_bits(16))
+    check_true("every piece runs once per tick", [len(looks), len(mixes), len(thoughts)] == [TICKS] * 3, "7 calls each")
+
+    seen_ok = all(torch.equal(mixes[t][0][0], looks[t][1][0]) for t in range(TICKS))
+    check_true("the synapse gets what attention saw this tick", seen_ok, "the same numbers in all 7 ticks")
+    z_before = [model.start_z.expand(STRINGS, -1)] + [thoughts[t][1] for t in range(TICKS - 1)]
+    z_ok = all(torch.equal(mixes[t][0][1], z_before[t]) for t in range(TICKS))
+    check_true("the synapse gets last tick's neurons, first the start values", z_ok, "the same numbers in all 7 ticks")
+
+    history = model.start_history.expand(STRINGS, -1, -1)
+    history_ok = True
+    for t in range(TICKS):
+        given = thoughts[t][0][0]                                        # (strings, neurons, memory)
+        history_ok = history_ok and torch.equal(given[:, :, :-1], history[:, :, 1:]) and torch.equal(given[:, :, -1], mixes[t][1])
+        history = given
+    check_true("the history moves one step per tick and ends with the synapse output", history_ok, "true in all 7 ticks")
+
+
+def check_ctm_known_numbers():
+    # by hand, 4 neurons, 3 picks (6 pairs), 3 bits, 3 ticks, no decay.
+    # Start z is s = (1, 2, 0, -1). The neuron models are set so that z is always v = (2, 1, 1, 0) afterwards.
+    # Answer pairs use neurons 0, 1, 3. Products of s: 1, 2, -1, 4, -2, 1. Products of v: 4, 2, 0, 1, 0, 0.
+    # The start counts too, so after tick t the answer sync is (s products + t * v products) / sqrt(t + 1).
+    # Query pairs use neurons 1, 2, 3. Products of s: 4, 0, -2, 0, 0, 1. Products of v: 1, 1, 0, 1, 0, 0.
+    # The query is made before z changes, so in tick t it is (s products + (t - 1) * v products) / sqrt(t).
+    # The answer layer does nothing, so the 6 sync numbers become 3 positions with 2 scores each.
+    model = CTM(length=3, width=8, neurons=4, heads=2, memory=3, hidden=2, picks=3, ticks=3)
+    with torch.no_grad():
+        model.start_z.copy_(torch.tensor([1., 2., 0., -1.]))
+        for p in [model.neuron_models.wei1, model.neuron_models.bias1, model.neuron_models.wei2]:
+            p.zero_()
+        model.neuron_models.bias2.copy_(torch.tensor([[4., 0.], [2., 0.], [2., 0.], [0., 0.]]))   # a gate of 0 lets half through
+        model.answer.weight.copy_(torch.eye(6))
+        model.answer.bias.zero_()
+    for picked in [model.ans_sync.rows, model.ans_sync.cols]:
+        picked.copy_(torch.tensor([0, 1, 3]))
+    for picked in [model.query_sync.rows, model.query_sync.cols]:
+        picked.copy_(torch.tensor([1, 2, 3]))
+    looks = []
+    record(model.attention, looks)
+    answers, _ = model(torch.tensor([[-1., 1., 1.], [1., 1., -1.]]))
+    expected = torch.stack([torch.tensor([[5., 4.], [-1., 5.], [-2., 1.]]) / 2 ** 0.5,
+                            torch.tensor([[9., 6.], [-1., 6.], [-2., 1.]]) / 3 ** 0.5,
+                            torch.tensor([[13., 8.], [-1., 7.], [-2., 1.]]) / 2])
+    check_close("known answers for 3 ticks", answers, expected.expand(2, 3, 3, 2))
+    queries = torch.stack([inputs[0] for inputs, _ in looks], dim=1)     # (strings, ticks, pairs)
+    expected = torch.stack([torch.tensor([4., 0., -2., 0., 0., 1.]),
+                            torch.tensor([5., 1., -2., 1., 0., 1.]) / 2 ** 0.5,
+                            torch.tensor([6., 2., -2., 2., 0., 1.]) / 3 ** 0.5])
+    check_close("known queries for 3 ticks", queries, expected.expand(2, 3, 6))
+
+
+def check_ctm_learning():
+    model = make_ctm(8)
+    bits = seeded_bits(8)
+    answers, _ = model(bits)
+    (answers * torch.randn(answers.shape)).sum().backward()
+    stuck = [name for name, p in model.named_parameters() if p.grad is None or (p.grad == 0).all()]
+    report("every trained part gets a gradient", stuck == [], "no stuck parts", stuck)
+    check_true("the start history learns in slots 1 to 7", (model.start_history.grad[:, 1:] != 0).any(dim=0).all(), "a gradient in each of those slots")
+
+    # practise on 5 strings: the error for running parity must drop a lot
+    targets = running_parity(bits)                                       # (strings, length), values 0 and 1
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+    losses = []
+    for step in range(100):
+        answers, _ = model(bits)
+        loss = torch.nn.functional.cross_entropy(answers[:, -1].reshape(-1, 2), targets.reshape(-1))
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        losses.append(loss.item())
+    report("100 training steps on 5 strings at least halve the error", losses[-1] < losses[0] / 2,
+           f"below {losses[0] / 2:.3f}", f"{losses[-1]:.3f}")
+
+
 if __name__ == "__main__":
     pieces = [
         ("BitEmbedding", [check_bit_embedding]),
@@ -355,6 +473,7 @@ if __name__ == "__main__":
         ("update_history", [check_update_history]),
         ("Synchrony", [check_synchrony_full_size, check_synchrony_picks, check_synchrony_known_numbers,
                        check_synchrony_decay, check_synchrony_learning]),
+        ("CTM", [check_ctm_full_size, check_ctm_wiring, check_ctm_known_numbers, check_ctm_learning]),
     ]
     summary = []
     for name, checks in pieces:

@@ -206,4 +206,83 @@ class Synchrony(nn.Module):
 
         return sync, sums_out, counts                                        # (strings, pairs) for all three
 
+class CTM(nn.Module):
+    """Takes in strings of -1/1 bits and gives out, for every tick, two scores per bit position plus the attention weights.
+    Its job is to join all the pieces into one loop, so the model can look at the bits several times and update its answer each tick."""
+
+    def __init__(self,length, width, neurons, heads, memory, hidden, picks, ticks):
+        super().__init__()
+        # 1. the pieces of the loop
+        self.pairs = picks*(picks+1)//2                                       # a plain int, e.g. 16 * 17 / 2 = 136
+        self.bit_embed = BitEmbedding(width=width)                            # (strings, length) -> (strings, length, width)
+        self.attention =Attention(query_size=self.pairs,width=width,heads=heads) # (strings, pairs) and the bit vectors -> (strings, width)
+        self.synapse = Synapse(width=width,neurons=neurons)                   # (strings, width) and (strings, neurons) -> (strings, neurons)
+        self.neuron_models = NeuronModels(neurons=neurons,memory=memory,hidden=hidden) # (strings, neurons, memory) -> (strings, neurons)
+        self.query_sync = Synchrony(neurons=neurons,picks=picks)              # (strings, neurons) -> (strings, pairs), decides where to look
+        self.ans_sync = Synchrony(neurons=neurons,picks=picks)                # (strings, neurons) -> (strings, pairs), decides the answer
+
+        # 2. two scores per bit position, one for each possible answer (0 or 1)
+        self.answer = nn.Linear(self.pairs, length*2)                         # (strings, pairs) -> (strings, length * 2)
+
+        self.length = length                                                  # a plain int, e.g. 16
+        self.ticks = ticks                                                    # a plain int, how many times the loop runs
+
+        # 3. learned starting values, because the first tick has no earlier tick to read from
+        b_z = 1/(neurons**0.5)                                                # a plain number, the largest starting value for z
+        b_h = 1/((neurons+memory)**0.5)                                       # a plain number, the largest starting value for the history
+        self.start_z = nn.Parameter(torch.empty(neurons).uniform_(-b_z, b_z)) # (neurons,)
+        self.start_history = nn.Parameter(torch.empty(neurons, memory).uniform_(-b_h, b_h)) # (neurons, memory)
+   
+
+    def forward(self, bits):                                                  # bits: (strings, length)
+        strings = bits.shape[0]                                               # a plain int, e.g. 5
+        bit_vectors = self.bit_embed(bits)                                    # (strings, length, width), never changes, so made once
+
+        # starting values: every string starts the same
+        z = self.start_z.expand(strings, -1)                                  # (strings, neurons)
+        history = self.start_history.expand(strings, -1, -1)                  # (strings, neurons, memory)
+
+        query_sums = torch.zeros(strings, self.pairs, device=bits.device)     # (strings, pairs)
+        query_counts = torch.zeros(strings, self.pairs, device=bits.device)   # (strings, pairs)
+        ans_sums = torch.zeros(strings, self.pairs, device=bits.device)       # (strings, pairs)
+        ans_counts = torch.zeros(strings, self.pairs, device=bits.device)     # (strings, pairs)
+
+        # the answer sums also count the starting z
+        _, ans_sums, ans_counts = self.ans_sync(z, ans_sums, ans_counts)      # both (strings, pairs), _ ignores the synchrony
+
+        all_answers = []
+        all_weights = []
+
+        for tick in range(self.ticks):
+            # 1. how pairs have moved together so far decides where to look
+            query, query_sums, query_counts = self.query_sync(z, query_sums, query_counts) # all (strings, pairs)
+
+            # 2. look at the bits
+            seen, weights = self.attention(query, bit_vectors)                # (strings, width), (strings, heads, length)
+
+            # 3. mix what it saw with what every neuron said last tick
+            new_inputs = self.synapse(seen, z)                                # (strings, neurons)
+
+            # 4. add them to each neuron's list
+            history = update_history(history, new_inputs)                     # (strings, neurons, memory)
+
+            # 5. every neuron turns its list into its new output
+            z = self.neuron_models(history)                                   # (strings, neurons)
+
+            # 6. update the pairs used for the answer
+            ans, ans_sums, ans_counts = self.ans_sync(z, ans_sums, ans_counts) # all (strings, pairs)
+
+            # 7. read this tick's answers
+            scores = self.answer(ans)                                         # (strings, length * 2)
+            scores = scores.reshape(strings, self.length, 2)                  # (strings, length, 2)
+
+            # 8. keep them
+            all_answers.append(scores)                                        # a list with one (strings, length, 2) per tick
+            all_weights.append(weights)                                       # a list with one (strings, heads, length) per tick
+
+        all_answers = torch.stack(all_answers, dim=1)                         # (strings, ticks, length, 2)
+        all_weights = torch.stack(all_weights, dim=1)                         # (strings, ticks, heads, length)
+        return all_answers, all_weights                                       # (strings, ticks, length, 2) and (strings, ticks, heads, length)
+
+
     
