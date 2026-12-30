@@ -2,7 +2,7 @@ import math
 import traceback
 import torch
 from data import make_bits, running_parity
-from model import BitEmbedding, Attention, Synapse, NeuronModels, update_history, Synchrony, CTM
+from model import BitEmbedding, Attention, Synapse, NeuronModels, update_history, Synchrony, CTM, ctm_loss
 
 # full sizes, used for every shape check
 STRINGS = 5
@@ -464,6 +464,62 @@ def check_ctm_learning():
            f"below {losses[0] / 2:.3f}", f"{losses[-1]:.3f}")
 
 
+def scores_for(right, targets):
+    # turn "probability of the right answer" (strings, ticks, length) into scores (strings, ticks, length, 2)
+    p = torch.tensor(right)
+    t = torch.tensor(targets).unsqueeze(1).expand(p.shape)
+    p_one = torch.where(t == 1, p, 1 - p)                                # probability of answering 1
+    return torch.stack((1 - p_one, p_one), dim=-1).log().requires_grad_()
+
+
+def check_ctm_loss_full_size():
+    for length in LENGTHS:
+        bits = seeded_bits(length)
+        targets = running_parity(bits)
+        model = make_ctm(length)
+        answers, _ = model(bits)
+        loss = ctm_loss(answers, targets)
+        check_shape(f"one single number with {length} bits", loss, ())
+        loss.backward()
+        check_true(f"the model gets a gradient from it, {length} bits", (model.answer.weight.grad != 0).any(), "a gradient in the answer layer")
+
+
+def check_ctm_loss_simple_cases():
+    targets = running_parity(seeded_bits(16))
+    # equal scores mean 50/50 everywhere, so the error is -log(0.5) = 0.6931
+    check_close("pure guessing gives 0.6931", ctm_loss(torch.zeros(STRINGS, TICKS, 16, 2), targets), torch.tensor(0.6931))
+    perfect = 20. * torch.nn.functional.one_hot(targets, 2).float().unsqueeze(1).expand(-1, TICKS, -1, -1)
+    check_close("perfect answers give 0", ctm_loss(perfect, targets), torch.tensor(0.))
+
+
+def check_ctm_loss_known_numbers():
+    # by hand, 2 strings, 3 ticks, 2 positions. The numbers are the probability given to the right answer.
+    # The error is -log(p): 0.5 -> 0.6931, 0.8 -> 0.2231, 0.1 -> 2.3026, 0.9 -> 0.1054.
+    # Entropy is lowest when p is far from 0.5, right or wrong.
+    # String 0: smallest error in tick 1 (0.2231), most sure in tick 2 (sure but wrong, 2.3026). Average 1.2629.
+    # String 1: tick 0 has the smallest error and is the most sure (0.1054). Average 0.1054.
+    # Loss: (1.2629 + 0.1054) / 2 = 0.6841.
+    targets = [[0, 1], [1, 1]]
+    answers = scores_for([[[0.5, 0.5], [0.8, 0.8], [0.1, 0.1]], [[0.9, 0.9], [0.5, 0.5], [0.6, 0.6]]], targets)
+    loss = ctm_loss(answers, torch.tensor(targets))
+    check_close("known number", loss, torch.tensor(0.6841))
+    loss.backward()
+    used = (answers.grad != 0).any(dim=3).any(dim=2)                     # (strings, ticks)
+    report("only the picked ticks are trained", used.tolist() == [[False, True, True], [True, False, False]],
+           [[False, True, True], [True, False, False]], used.tolist())
+
+
+def check_ctm_loss_surest_tick():
+    # by hand, the entropy must be averaged over the positions, so one very sure position can't hide an unsure one.
+    # Tick 0: one position certain, one 50/50. Entropy (0 + 0.6931) / 2 = 0.3466, error (0 + 0.6931) / 2 = 0.3466.
+    # Tick 1: both positions 0.1. Entropy 0.3251 each, so this is the surest tick. Error 2.3026.
+    # Smallest error 0.3466, surest tick's error 2.3026. Average 1.3246.
+    targets = [[0, 1], [1, 0]]
+    right = [[1 - 1e-6, 0.5], [0.1, 0.1]]
+    answers = scores_for([right, right], targets)
+    check_close("one very sure position doesn't make the whole tick sure", ctm_loss(answers, torch.tensor(targets)), torch.tensor(1.3246))
+
+
 if __name__ == "__main__":
     pieces = [
         ("BitEmbedding", [check_bit_embedding]),
@@ -474,6 +530,7 @@ if __name__ == "__main__":
         ("Synchrony", [check_synchrony_full_size, check_synchrony_picks, check_synchrony_known_numbers,
                        check_synchrony_decay, check_synchrony_learning]),
         ("CTM", [check_ctm_full_size, check_ctm_wiring, check_ctm_known_numbers, check_ctm_learning]),
+        ("ctm_loss", [check_ctm_loss_full_size, check_ctm_loss_simple_cases, check_ctm_loss_known_numbers, check_ctm_loss_surest_tick]),
     ]
     summary = []
     for name, checks in pieces:

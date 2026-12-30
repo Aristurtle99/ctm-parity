@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 from data import make_bits
+import torch.nn.functional as F
 
 
 class BitEmbedding(nn.Module):
@@ -284,5 +285,31 @@ class CTM(nn.Module):
         all_weights = torch.stack(all_weights, dim=1)                         # (strings, ticks, heads, length)
         return all_answers, all_weights                                       # (strings, ticks, length, 2) and (strings, ticks, heads, length)
 
+def ctm_loss(answers, targets):                                               # answers: (strings, ticks, length, 2), targets: (strings, length), values 0 and 1
+    """Takes in the scores of every tick and the right answers, and gives out one number: how wrong the model is.
+    Its job is to train two ticks per string: the one with the smallest error, and the one where the model is most sure."""
 
-    
+    strings, ticks, length, _ = answers.shape                                 # plain ints, e.g. 5, 7, 16
+
+    # 1. the error of every tick: compare each one with the same right answers
+    copied = targets.unsqueeze(1).expand(-1, ticks, -1)                       # (strings, ticks, length)
+    loss = F.cross_entropy(answers.reshape(-1, 2), copied.reshape(-1), reduction="none") # (strings * ticks * length,), one error per answer
+    loss = (loss.reshape(strings, ticks, length)).mean(dim=2)                 # (strings, ticks), averaged over the positions
+
+    # 2. the entropy of every tick: -sum(p * log(p)) over the 2 choices, averaged over the positions. Low means sure
+    log = F.log_softmax(answers, dim=-1)                                      # (strings, ticks, length, 2), the log of each probability
+    entropy = -(log.exp() * log).sum(dim=-1).mean(dim=2)                      # (strings, ticks)
+
+    # 3. pick two ticks for every string
+    min_loss_tick = loss.argmin(dim=1)                                        # (strings,), the tick number with the smallest error
+    min_entropy_tick = entropy.argmin(dim=1)                                  # (strings,), the tick number where it is most sure
+
+    # 4. read the error at those ticks
+    rows = torch.arange(strings, device=answers.device)                       # (strings,), the numbers 0, 1, 2, ... to pair each string with its own tick
+    least_loss = loss[rows, min_loss_tick]                                    # (strings,)
+    surest_loss = loss[rows, min_entropy_tick]                                # (strings,)
+
+    # 5. average the two errors, then average over the strings
+    avg_loss = ((least_loss +surest_loss)/2).mean(dim=0)                      # (), a single number
+
+    return avg_loss                                                           # (), a single number
