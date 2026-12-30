@@ -27,7 +27,7 @@ if __name__ == "__main__":
     untrained = evaluate(rnn,all_strings(16))
     print(f"untrained - {untrained}")
     rnn_trained = RNN(hidden_size=32)
-    rnn_trained.load_state_dict(torch.load("rnn_seed0.pt"))
+    rnn_trained.load_state_dict(torch.load("checkpoints/rnn/rnn_seed0.pt"))
     trained_string,trained_pos = evaluate(rnn_trained,all_strings(16))
     print(f"trained(string) - {trained_string}, trained(pos)- {trained_pos}")
 

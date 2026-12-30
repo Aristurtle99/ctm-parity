@@ -24,7 +24,7 @@ for i in range(STEPS):
     opt.step()
     if i % 100 == 0:
         print(i, loss.item())
-torch.save(rnn.state_dict(), "rnn_seed0.pt")
+torch.save(rnn.state_dict(), "checkpoints/rnn/rnn_seed0.pt")
 
 
 

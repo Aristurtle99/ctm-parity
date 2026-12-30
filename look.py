@@ -4,7 +4,7 @@ from rnn import RNN
 from evaluate import all_strings
 torch.set_printoptions(precision=2, sci_mode=False)
 rnn = RNN(hidden_size=32)
-rnn.load_state_dict(torch.load("rnn_seed0.pt"))
+rnn.load_state_dict(torch.load("checkpoints/rnn/rnn_seed0.pt"))
 bits = all_strings(16)
 
 with torch.no_grad():

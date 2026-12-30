@@ -59,7 +59,7 @@ if __name__ == "__main__":
         scheduler.step()
 
         if step % 1000 == 0:
-            torch.save(model.state_dict(), f"checkpoints/ctm/ctm_{length}bits_seed{weight_seed}_step{step}.pt")
+            torch.save(model.state_dict(), f"checkpoints/ctm/steps/ctm_{length}bits_seed{weight_seed}_step{step}.pt")
         
         if step % 100 == 0:
             print(f"step {step}  loss {loss.item():.4f}  {time.time() - start:.0f}s")
