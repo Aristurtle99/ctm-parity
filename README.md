@@ -89,4 +89,4 @@ The trained copies aren't in the repo. Run `train_ctm.py` with seeds 0 to 29 to 
 
 ## Who did what
 
-I wrote the model's pieces, the attention measure, the option to hide bits and the blind test, and came up with the idea that failing copies don't look enough at the last bits. Claude (an AI model) wrote the main loop, the training, the plots and the checks, designed the tests that hide or grey out bits, and wrote the other experiment scripts.
+I wrote the model's pieces, the attention measure, the option to hide bits and the blind test, and came up with the idea that failing copies don't look enough at the last bits. Claude (an AI model) wrote the main loop, the training, the plots, the checks, the grey test and the lock test, and came up with the idea of hiding and greying out bits.
