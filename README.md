@@ -87,5 +87,4 @@ The trained copies aren't in the repo. Run `train_ctm.py` with seeds 0 to 29 to 
 | `rnn.py`, `look.py`, `break_it.py` | a warm-up on a plain RNN |
 
 ## Who did what
-
-I wrote the pieces of the model, the attention measure and the option to hide bits. Claude (an AI model) wrote the main tick loop, the training script, the plots, most of the comments, the checks and the scripts that run the experiments. It also explained things and reviewed my code as I went.
+I wrote the model's pieces, the attention measure and the option to hide bits, and came up with the idea that failing copies don't look enough at the last bits. Claude wrote the main loop, the training, the plots and the checks, and designed and wrote the tests that hide or grey out bits.
