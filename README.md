@@ -80,11 +80,13 @@ The trained copies aren't in the repo. Run `train_ctm.py` with seeds 0 to 29 to 
 | `data.py` | makes the bits and the right answers |
 | `train_ctm.py` | trains one copy |
 | `last_bits.py` | measures how much a copy looks at the last two bits |
-| `grey_test.py`, `blind_test.py` | make the last two bits unreadable and see what breaks |
+| `my_blind_test.py` | hides the last two bits and sees what breaks |
+| `grey_test.py` | makes the last two bits grey instead, and sees what breaks |
 | `lock_test.py` | finds the tick when each bit is taken in |
 | `plot_*.py` | draw the pictures in `plots/` |
 | `checks.py` | tests for the model |
 | `rnn.py`, `look.py`, `break_it.py` | a warm-up on a plain RNN |
 
 ## Who did what
-I wrote the model's pieces, the attention measure and the option to hide bits, and came up with the idea that failing copies don't look enough at the last bits. Claude wrote the main loop, the training, the plots and the checks, and designed and wrote the tests that hide or grey out bits.
+
+I wrote the model's pieces, the attention measure, the option to hide bits and the blind test, and came up with the idea that failing copies don't look enough at the last bits. Claude (an AI model) wrote the main loop, the training, the plots and the checks, designed the tests that hide or grey out bits, and wrote the other experiment scripts.
