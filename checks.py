@@ -464,6 +464,69 @@ def check_ctm_learning():
            f"below {losses[0] / 2:.3f}", f"{losses[-1]:.3f}")
 
 
+def make_blinding_ctm(length):
+    # small and untrained, with 20 ticks so there are 10 early and 10 late ones
+    return CTM(length=length, width=16, neurons=32, heads=HEADS, memory=MEMORY, hidden=4, picks=PICKS, ticks=20)
+
+
+def check_blinding_defaults():
+    model = make_blinding_ctm(16)
+    bits = seeded_bits(16)
+    with torch.no_grad():
+        answers, weights = model(bits)
+        same_answers, same_weights = model(bits, hide=[14, 15], blind_ticks=())
+    # nan is never equal to anything, so this also fails if either run is broken
+    check_true("1. defaults give the same answers as hiding on no ticks", torch.equal(answers, same_answers), "exactly the same answers")
+    check_true("1. defaults give the same weights as hiding on no ticks", torch.equal(weights, same_weights), "exactly the same weights")
+    check_true("5. no nan or inf with the defaults", answers.isfinite().all() and weights.isfinite().all(), "only normal numbers")
+
+
+def check_blinding_early_ticks():
+    model = make_blinding_ctm(16)
+    with torch.no_grad():
+        answers, weights = model(seeded_bits(16), hide=[14, 15], blind_ticks=range(0, 10))   # weights: (strings, ticks, heads, length)
+    check_shape("weights shape while blinding", weights, (STRINGS, 20, HEADS, 16))
+    check_true("2. bits 14 and 15 get exactly 0 on ticks 0 to 9", (weights[:, :10, :, 14:] == 0).all(), "0 for every string and head")
+    check_true("3. bits 14 and 15 get more than 0 on ticks 10 to 19", (weights[:, 10:, :, 14:] > 0).all(), "above 0 for every string and head")
+    check_close("4. every head's weights still add up to 1 while blind", weights[:, :10].sum(dim=3), torch.ones(STRINGS, 10, HEADS))
+    check_true("5. no nan or inf while blinding", answers.isfinite().all() and weights.isfinite().all(), "only normal numbers")
+
+
+def check_blinding_late_ticks():
+    model = make_blinding_ctm(16)
+    bits = seeded_bits(16)
+    with torch.no_grad():
+        answers, weights = model(bits)
+        late_answers, late_weights = model(bits, hide=[14, 15], blind_ticks=range(10, 20))
+    check_true("6. blinding ticks 10 to 19 leaves the answers on ticks 0 to 9 alone", torch.equal(answers[:, :10], late_answers[:, :10]), "exactly the same answers")
+    check_true("6. blinding ticks 10 to 19 leaves the weights on ticks 0 to 9 alone", torch.equal(weights[:, :10], late_weights[:, :10]), "exactly the same weights")
+
+
+def check_blinding_other_sizes():
+    for length, hide in [(16, [0]), (4, [0]), (4, [2, 3])]:
+        model = make_blinding_ctm(length)
+        with torch.no_grad():
+            answers, weights = model(seeded_bits(length), hide=hide, blind_ticks=range(0, 10))
+        seen = [bit for bit in range(length) if bit not in hide]
+        label = f"7. {length} bits, hide={hide}:"
+        check_true(f"{label} hidden bits get 0 while blind", (weights[:, :10][:, :, :, hide] == 0).all(), "0 for every string and head")
+        check_true(f"{label} the other bits get more than 0 while blind", (weights[:, :10][:, :, :, seen] > 0).all(), "above 0 for every string and head")
+        check_true(f"{label} every bit gets more than 0 afterwards", (weights[:, 10:] > 0).all(), "above 0 for every string and head")
+        check_true(f"{label} no nan or inf", answers.isfinite().all() and weights.isfinite().all(), "only normal numbers")
+
+
+def check_blinding_training():
+    model = make_blinding_ctm(16)
+    bits = seeded_bits(16)
+    answers, _ = model(bits)
+    loss = ctm_loss(answers, running_parity(bits))
+    loss.backward()
+    # backward doesn't crash on nan, so look at the numbers too
+    check_true("8. the training loss is a normal number with the defaults", loss.isfinite(), "not nan or inf")
+    bad = [name for name, p in model.named_parameters() if p.grad is None or not p.grad.isfinite().all()]
+    report("8. every trained part gets a normal gradient", bad == [], "no parts with a missing, nan or inf gradient", bad)
+
+
 def scores_for(right, targets):
     # turn "probability of the right answer" (strings, ticks, length) into scores (strings, ticks, length, 2)
     p = torch.tensor(right)
@@ -530,6 +593,8 @@ if __name__ == "__main__":
         ("Synchrony", [check_synchrony_full_size, check_synchrony_picks, check_synchrony_known_numbers,
                        check_synchrony_decay, check_synchrony_learning]),
         ("CTM", [check_ctm_full_size, check_ctm_wiring, check_ctm_known_numbers, check_ctm_learning]),
+        ("Blinding", [check_blinding_defaults, check_blinding_early_ticks, check_blinding_late_ticks,
+                      check_blinding_other_sizes, check_blinding_training]),
         ("ctm_loss", [check_ctm_loss_full_size, check_ctm_loss_simple_cases, check_ctm_loss_known_numbers, check_ctm_loss_surest_tick]),
     ]
     summary = []

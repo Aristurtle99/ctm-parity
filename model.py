@@ -56,7 +56,7 @@ class Attention(nn.Module):
         self.value = nn.Linear(width, width)       # (strings, positions, width) -> same shape
         self.out = nn.Linear(width, width)         # (strings, width) -> (strings, width)
 
-    def forward(self, state, bits_vectors):                              # state: (strings, query_size), bits_vectors: (strings, positions, width)
+    def forward(self, state, bits_vectors,hide=None):                    # state: (strings, query_size), bits_vectors: (strings, positions, width), hide: a list of positions like [14, 15], or None
         # 1. query = what the state is looking for, key = what each bit offers, value = what each bit passes on
         query = self.query(state)                                        # (strings, width), one query per string
         key = self.key(bits_vectors)                                     # (strings, positions, width)
@@ -73,6 +73,10 @@ class Attention(nn.Module):
         # 3. dot product of the query with every key: a bigger score means a better match
         scores = query @ key.transpose(-2, -1)                           # (.., 1, head_size) @ (.., head_size, positions) -> (strings, heads, 1, positions)
         scores = scores / (self.head_size ** 0.5)                        # same shape, scaled down so softmax doesn't put nearly everything on one bit
+
+        # hide some bits if asked: a score of minus infinity becomes a weight of exactly 0 in the softmax
+        if hide is not None:                                             # without this, None would select every score
+            scores[:,:,:,hide] = float("-inf")                           # same shape, only the hidden positions change
 
         # 4. turn scores into weights that add up to 1 across the positions
         weights = torch.softmax(scores, dim=-1)                          # (strings, heads, 1, positions)
@@ -235,7 +239,7 @@ class CTM(nn.Module):
         self.start_history = nn.Parameter(torch.empty(neurons, memory).uniform_(-b_h, b_h)) # (neurons, memory)
    
 
-    def forward(self, bits):                                                  # bits: (strings, length)
+    def forward(self, bits,hide = None,blind_ticks = ()):                     # bits: (strings, length), hide: a list of positions or None, blind_ticks: the ticks that hide them, counted from 0
         strings = bits.shape[0]                                               # a plain int, e.g. 5
         bit_vectors = self.bit_embed(bits)                                    # (strings, length, width), never changes, so made once
 
@@ -258,8 +262,11 @@ class CTM(nn.Module):
             # 1. how pairs have moved together so far decides where to look
             query, query_sums, query_counts = self.query_sync(z, query_sums, query_counts) # all (strings, pairs)
 
-            # 2. look at the bits
-            seen, weights = self.attention(query, bit_vectors)                # (strings, width), (strings, heads, length)
+            # 2. look at the bits, without the hidden ones on blind ticks
+            if tick in blind_ticks:
+                seen, weights = self.attention(query, bit_vectors,hide)       # (strings, width), (strings, heads, length), weight 0 on hidden bits
+            else:
+                seen, weights = self.attention(query, bit_vectors)            # same shapes, every bit visible
 
             # 3. mix what it saw with what every neuron said last tick
             new_inputs = self.synapse(seen, z)                                # (strings, neurons)

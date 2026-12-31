@@ -21,4 +21,4 @@ for seed, ax in enumerate(axes.flat):
     ax.set_ylabel("tick")
 
 plt.tight_layout()
-plt.savefig("reading.png", dpi=150)
+plt.savefig("plots/reading.png", dpi=150)
