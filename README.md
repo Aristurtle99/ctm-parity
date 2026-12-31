@@ -1,31 +1,91 @@
 # ctm-parity
 
-Why do some Continuous Thought Machines learn to read backwards?
+I trained the same small network 30 times on the same data, changing only the random starting weights. Most copies learned to read their input backwards. Some read it forwards, and some do both.
 
-A [Continuous Thought Machine](https://arxiv.org/abs/2505.05522) (CTM, Sakana AI) can look at its whole input for many steps and choose where to look at each one. In the paper's parity task, one run learned to read the bits left to right and another right to left, and both solved it.
+This repo is me trying to work out what each kind is doing inside.
 
-Backwards is strange, because every answer depends on the first bit, which that run looks at last. This project rebuilds a small CTM from scratch and tries to work out what each kind is doing.
+![When each copy takes in each bit](plots/lock.png)
 
-## The task
+*One panel per copy. Left to right is the bit's position, and height is the step ("tick") by which the copy has taken that bit in. Falling lines read backwards, rising lines read forwards.*
 
-Given 16 bits of +1 and -1, say at every position whether the number of -1s so far is even (0) or odd (1).
+## The setup
 
-## Status
+**The task is running parity.** The network gets 16 bits, each +1 or -1. For every position it has to say whether the number of -1s so far is even (0) or odd (1).
 
-- [x] Parity data and tests
-- [x] Warm-up: an RNN that gets all 65,536 strings right, and a memory swap showing its answers depend on the parity it stores
-- [ ] The CTM: embedding, attention, synapse and neuron-level models done; synchronization, tick loop and loss to go
-- [ ] Train many copies and sort them into forwards and backwards
-- [ ] Work out how each kind solves it
+| | | | | |
+| --- | --- | --- | --- | --- |
+| bits | +1 | -1 | -1 | +1 |
+| answers | 0 | 1 | 0 | 0 |
+
+**The network is a small Continuous Thought Machine (CTM)**, a design by [Sakana AI](https://pub.sakana.ai/ctm/) ([paper](https://arxiv.org/abs/2505.05522)). It sees all the bits at once and thinks for 20 ticks. On every tick it chooses which bits to look at.
+
+Sakana showed that some of their parity models read forwards and others backwards. I wanted to know how each kind works, and why a copy ends up as one or the other.
+
+## What I've found so far
+
+**1. The copies fall into three groups.**
+
+| Reading order | Copies | Get at least 95% of strings fully right |
+| --- | --- | --- |
+| Backwards | 18 | 7 |
+| Forwards | 6 | 6 |
+| Backwards, then back to the last bits | 6 | 6 |
+
+Scores are on all 65,536 possible 16-bit strings.
+
+**2. The copies that fail barely look at the last two bits.** All 11 of them read backwards, and their mistakes are almost all in the last one or two answers. I guessed this from the first 10 copies and wrote it down before plotting the other 20.
+
+**3. The looking is really used.** I made the last two bits unreadable, either in the first half of the ticks or in the second half, in four copies:
+
+| Copy | When it looks at the last bits | Last answer, normal | Unreadable when it looks |
+| --- | --- | --- | --- |
+| 1 | early | 100% | 51% |
+| 25 | early | 99% | 50% |
+| 17 | late | 99% | 52% |
+| 22 | late | 99% | 51% |
+
+50% is a coin flip. The first 14 answers stayed at 99 to 100%.
+
+## How I measure the reading order
+
+I replace one bit with a "grey" version, halfway between +1 and -1, from some tick onwards. If the answer for that position still comes out right, the copy had already taken the bit in. Doing this for every bit and every tick gives the picture at the top.
+
+My first try hid the bits from attention completely. That broke answers that don't even depend on those bits, which looked exciting for about six minutes. It turned out that hiding a bit pushes the attention onto its neighbours, and that was doing the damage. Grey bits leave the attention where it was, so I use those now.
+
+## What I don't know yet
+
+- What a copy keeps in its memory while it reads, especially a backwards one. It sees bit 1 last, and every answer needs bit 1.
+- Why a copy picks one order, and how early in training that happens.
+- Whether Sakana's full-size models work the same way.
+
+These are small models on a toy task, and result 3 was only tested on four copies that I picked because they were clear cases.
 
 ## Run it
 
 ```
-pip install -r requirements.txt
-python test_data.py
-python train_rnn.py
-python evaluate.py
-python checks.py
+python -m venv .venv
+source .venv/bin/activate
+pip install torch matplotlib
+
+python train_ctm.py 0      # train the copy with starting-weight seed 0, about 11 minutes on a MacBook
+python lock_test.py        # measure the reading order, needs all 30 copies
+python plot_lock.py        # draw the picture at the top
 ```
 
-I write the model and the experiments. Claude explains, reviews, and writes the checks and most of the comments.
+The trained copies aren't in the repo. Run `train_ctm.py` with seeds 0 to 29 to make them, and put the final files in `checkpoints/`.
+
+| File | What it does |
+| --- | --- |
+| `model.py` | the CTM and its loss |
+| `data.py` | makes the bits and the right answers |
+| `train_ctm.py` | trains one copy |
+| `last_bits.py` | measures how much a copy looks at the last two bits |
+| `grey_test.py`, `blind_test.py` | make the last two bits unreadable and see what breaks |
+| `lock_test.py` | finds the tick when each bit is taken in |
+| `plot_*.py` | draw the pictures in `plots/` |
+| `checks.py` | tests for the model |
+| `rnn.py`, `look.py`, `break_it.py` | a warm-up on a plain RNN |
+
+## Who did what
+
+I wrote the pieces of the model, the attention measure and the option to hide bits. Claude (an AI model) wrote the main tick loop, the training script, the plots, most of the comments, the checks and the scripts that run the experiments. It also explained things and reviewed my code as I went.
